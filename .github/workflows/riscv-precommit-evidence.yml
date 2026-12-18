@@ -23,24 +23,18 @@ jobs:
       matrix:
         include:
           - variant: base
-            revision: e0d00e4b8eb0c89ec30921d0695cfdd409e9c211
-            tree: 27deae2ec766f48dda760397bc6c4d0872ceedf9
-          - variant: erf
-            revision: ec0fbf5e9b3e9d796ccae667a437f2e97c3f9cde
-            tree: 94453352d881e58ebf423b67d7ccea2ba449eef5
-          - variant: bf16
-            revision: 6592612016059859dff1e93bd534edc1a5737615
-            tree: 8b860fc3eba99f6eccfe4b473c00a829b7ea9af3
+            revision: b689245e237033f4e6a6d0798e45b7533ec36996
+            tree: bdc950c1c06aa605ddf169f52c3c2e63a2364bde
           - variant: openmp
-            revision: dfdc85947fe914d04906f5d0206c020c208bd400
-            tree: 2cc5383ab7ca9209554779029edb9ccc31a41432
+            revision: cfb22dba724ecf6ddcee591f0546b23cfb1c335d
+            tree: 00b0a6250e41070dbdbc3ab06edc97f3d2672f4a
     steps:
       - name: Check out the exact tested source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ matrix.revision }}
           path: source
-          fetch-depth: 1
+          fetch-depth: 2
           persist-credentials: false
       - name: Set up the official workflow's Python version
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -72,16 +66,17 @@ jobs:
             docker --version
             docker info
           } > "$GITHUB_WORKSPACE/evidence/provenance.txt" 2>&1
-          sha256sum .pre-commit-config.yaml .github/workflows/pre-commit.yml > "$GITHUB_WORKSPACE/evidence/config-before.sha256"
+          sha256sum .pre-commit-config.yaml .github/workflows/_reusable-pre-commit.yml > "$GITHUB_WORKSPACE/evidence/config-before.sha256"
           cat "$GITHUB_WORKSPACE/evidence/provenance.txt"
           cat "$GITHUB_WORKSPACE/evidence/config-before.sha256"
-      - name: Run the unchanged official all-files manual command
+      - name: Check all files with upstream manual settings
         working-directory: source
         shell: bash
         run: |
           set -euo pipefail
           evidence="$GITHUB_WORKSPACE/evidence"
-          printf '%s\n' 'uvx pre-commit run --show-diff-on-failure --color=always --all-files --hook-stage manual' > "$evidence/command.txt"
+          export SKIP=pip-compile TY_OUTPUT_FORMAT=github
+          printf '%s\n' 'SKIP=pip-compile TY_OUTPUT_FORMAT=github uvx pre-commit run --show-diff-on-failure --color=always --all-files --hook-stage manual' > "$evidence/command.txt"
           set +e
           uvx pre-commit run --show-diff-on-failure --color=always --all-files --hook-stage manual 2>&1 | tee "$evidence/pre-commit.log"
           pipeline_status=("${PIPESTATUS[@]}")
@@ -89,7 +84,7 @@ jobs:
           printf 'pre_commit_exit=%s\ntee_exit=%s\n' "${pipeline_status[0]}" "${pipeline_status[1]}" > "$evidence/exit-status.txt"
           git diff --binary --no-ext-diff > "$evidence/changes.patch"
           git status --porcelain=v1 > "$evidence/status-after.txt"
-          sha256sum .pre-commit-config.yaml .github/workflows/pre-commit.yml > "$evidence/config-after.sha256"
+          sha256sum .pre-commit-config.yaml .github/workflows/_reusable-pre-commit.yml > "$evidence/config-after.sha256"
           cat "$evidence/exit-status.txt"
           {
             echo '## Supplemental fork check'
@@ -106,6 +101,15 @@ jobs:
             echo 'Tracked source changes remain after a zero pre-commit exit.'
             exit 1
           fi
+      - name: Check pip-compile inputs against the upstream base
+        if: matrix.variant == 'openmp' && !cancelled()
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^2)" = b689245e237033f4e6a6d0798e45b7533ec36996
+          uvx pre-commit run pip-compile --show-diff-on-failure --color=always --hook-stage manual --from-ref HEAD^2 --to-ref HEAD 2>&1 | tee "$GITHUB_WORKSPACE/evidence/pip-compile.log"
+          test -z "$(git status --porcelain=v1 --untracked-files=no)"
       - name: Preserve raw results, including failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
