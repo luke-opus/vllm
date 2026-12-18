@@ -1,0 +1,68 @@
+name: RISC-V OpenMP policy and loader probe
+
+"on":
+  push:
+    branches: [riscv-rise-openmp-preload]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rise-openmp-preload
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.repository == 'luke-opus/vllm' && github.ref == 'refs/heads/riscv-rise-openmp-preload'
+    runs-on: ubuntu-24.04-riscv
+    timeout-minutes: 30
+    steps:
+      - name: Compare actual child startup before importing PyTorch
+        shell: bash
+        env:
+          BASE_SHA: b689245e237033f4e6a6d0798e45b7533ec36996
+          FIXED_SHA: cfb22dba724ecf6ddcee591f0546b23cfb1c335d
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$FIXED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(uname -m)" == riscv64 && "$(uname -s)" == Linux ]]
+          grep -qx 'ID=ubuntu' /etc/os-release
+          grep -qx 'VERSION_ID="24.04"' /etc/os-release
+          uname -a
+          head -n 16 /proc/cpuinfo
+          echo "base=$BASE_SHA fixed=$FIXED_SHA probe=$GITHUB_SHA"
+          dir="$(mktemp -d "$RUNNER_TEMP/riscv-omp.XXXXXX")"
+          cd "$dir"
+          mkdir base fixed
+          download() {
+            curl --http1.1 -fsSL --retry 3 --retry-all-errors --connect-timeout 30 \
+              --max-time 600 "$1" -o "$2"
+          }
+          raw=https://raw.githubusercontent.com
+          download "$raw/luke-opus/vllm/$GITHUB_SHA/native-runtime/preload-probe.py" probe.py
+          sha256sum probe.py
+          for file in cpu.py interface.py; do
+            download "$raw/vllm-project/vllm/$BASE_SHA/vllm/platforms/$file" "base/$file"
+            download "$raw/luke-opus/vllm/$FIXED_SHA/vllm/platforms/$file" "fixed/$file"
+          done
+          if [[ ! -x /usr/bin/python3.12 || ! -e /usr/lib/riscv64-linux-gnu/libgomp.so.1 ]] || ! command -v unzip >/dev/null; then
+            sudo -n apt-get -o Acquire::Retries=3 update
+            sudo -n apt-get -o Acquire::Retries=3 install -y --no-install-recommends python3.12 libgomp1 unzip
+          fi
+          download https://files.pythonhosted.org/packages/8d/c9/a412c2aa0494b307fce8c9c8234827f2fedb888954d3b3c8930a32a047c9/uv-0.13.6-py3-none-manylinux_2_31_riscv64.whl uv.zip
+          echo '8542dcf118ce8a7cf2e4ba1fea7f5cc1638bc02b5b30dab1ead7e9034dc62fd3  uv.zip' | sha256sum -c -
+          unzip -q uv.zip -d uv-dist
+          uv="$dir/uv-dist/uv-0.13.6.data/scripts/uv"
+          chmod +x "$uv"
+          export UV_CACHE_DIR="$dir/uv-cache"
+          "$uv" venv --python /usr/bin/python3.12 .venv
+          wheel=torch-2.14.0+cpu-cp312-cp312-manylinux_2_39_riscv64.whl
+          download 'https://github.com/riseproject-dev/python-wheels/releases/download/torch-v2.14.0%2Bcpu-20260905085853/torch-2.14.0%2Bcpu-cp312-cp312-manylinux_2_39_riscv64.whl' "$wheel"
+          echo "23da9af03ed3d293814721f0e9fdf50d5f49d1c4dfd922c6b547829d78783c12  $wheel" | sha256sum -c -
+          "$uv" pip install --python .venv/bin/python "$wheel" setuptools==78.1.1 \
+            --index https://pypi.riseproject.dev/simple --index-strategy unsafe-best-match
+          "$uv" pip check --python .venv/bin/python
+          "$uv" pip freeze --python .venv/bin/python
+          env -u LD_PRELOAD .venv/bin/python -I -u probe.py
